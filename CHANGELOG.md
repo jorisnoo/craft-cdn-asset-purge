@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.2] - 2026-12-14
+
+### Fixed
+
+- Continue purging the remaining URLs when Bunny Core rejects a single URL with HTTP 400, 413, 414 or 422. The rejected request still appears as failed in the queue. Authentication errors stop the batch.
+
 ## [1.1.1] - 2026-11-19
 
 ### Fixed

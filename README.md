@@ -84,7 +84,7 @@ Requests are shaped for Bunny's purge rate limits, which use a separate token bu
 - For Bunny Core, the next job is delayed one second after an exact URL or two seconds after a wildcard URL. Compatible custom gateways receive JSON batches of up to 50 exact or 15 wildcard URLs, delayed 10 and 30 seconds respectively between batches.
 - On `429 Too Many Requests` the batch is queued again after the `Retry-After` header (or the body's `retry_after_seconds`). The wait is capped at 5 minutes and never shorter than the refill window above, because Bunny's advertised wait can be too short. If no wait is given, it waits 60 seconds.
 - On a `5xx` response, a timeout or a connection error, the batch is queued again with a growing delay.
-- After 10 failed tries, or on any other error response (for example `401`), the job fails and shows as failed in the Queue Manager, where you can retry it. Failures are no longer only logged.
+- After 10 failed tries, or on any other error response (for example `401`), the job fails and shows as failed in the Queue Manager, where you can retry it. For native single-URL requests, a 400, 413, 414 or 422 still queues the remaining URLs. Authentication failures stop the chain.
 - Requests time out after 10 seconds (5 seconds to connect), so a hanging endpoint cannot block the queue.
 
 `CdnAssetPurgeService::purgeUrls()` follows the same rules when you call it directly: it sends the first batch right away, queues the rest, and throws `PurgeFailedException` for a failure that retrying cannot fix.

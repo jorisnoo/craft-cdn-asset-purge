@@ -135,6 +135,12 @@ class CdnAssetPurgeService
             return;
         }
 
+        // Native requests contain one URL. A malformed or oversized URL
+        // cannot invalidate the rest. Stop the chain on service-wide errors.
+        if ($native && $remaining !== [] && in_array($status, [400, 413, 414, 422], true)) {
+            $this->queue($remaining, 0, $batch->wildcard ? 2 : 1);
+        }
+
         $body = mb_substr(trim((string) $response->getBody()), 0, 500);
 
         throw new PurgeFailedException("CDN purge request was rejected with HTTP {$status}: {$body}");

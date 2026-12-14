@@ -199,3 +199,16 @@ it('sends one documented native purge and paces the untouched tail', function ()
             ->and($query)->toBe(['async' => 'true', 'url' => $i === 0 ? $exact : $prefixes[0]]);
     }
 });
+
+it('continues native purges only after URL-specific rejections', function (int $status, bool $continue) {
+    $this->handler = HandlerStack::create(new MockHandler([new Response($status)]));
+    $service = new CdnAssetPurgeService('https://api.bunny.net/purge', 'test', 'access_key');
+    $urls = ['https://cdn.example/bad', 'https://cdn.example/good'];
+    expect(fn () => $service->purgeUrls($urls, 2))->toThrow(PurgeFailedException::class, "HTTP $status");
+    if ($continue) {
+        expect($this->jobs)->toHaveCount(1)->and($this->jobs[0]->urls)->toBe([$urls[1]])
+            ->and($this->jobs[0]->attempt)->toBe(0)->and($this->delays)->toBe([1]);
+    } else {
+        expect($this->jobs)->toBeEmpty();
+    }
+})->with([[400, true], [414, true], [422, true], [401, false], [403, false]]);
