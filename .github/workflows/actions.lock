@@ -6,6 +6,7 @@ workflows:
     '.github/workflows/checks.yml':
         - 'actions/checkout@v7.0.1'
         - 'shivammathur/setup-php@2.40.0'
+    '.github/workflows/dependabot-auto-merge.yml': []
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
 dependencies:
