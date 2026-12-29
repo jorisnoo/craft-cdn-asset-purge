@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.3] - 2026-12-29
+
+### Fixed
+
+- Purge files whose changes were already saved when a request fails or exits early, for example while deleting a folder. Their URLs are queued as PHP shuts down.
+- Purge image transforms that Craft deletes while it renders a page.
+- If the queue is unavailable, log the affected URLs so they can be purged manually.
+
 ## [1.1.2] - 2026-12-14
 
 ### Fixed
