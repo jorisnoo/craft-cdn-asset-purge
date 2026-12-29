@@ -29,7 +29,15 @@ use yii\base\ActionEvent;
 use yii\base\Event;
 use yii\db\Connection;
 
+function shutDown(): void
+{
+    foreach ($GLOBALS['shutdownFunctions'] as $function) {
+        $function();
+    }
+}
+
 beforeEach(function () {
+    $GLOBALS['shutdownFunctions'] = [];
     $this->settings = ['apiKey' => 'test', 'filesystems' => ['images', 'renditions']];
     $this->config = $this->createStub(Config::class);
     $this->config->method('getGeneral')->willReturn(new GeneralConfig());
@@ -38,6 +46,7 @@ beforeEach(function () {
         'guzzle' => ['handler' => $this->handler],
     });
     $this->jobs = [];
+    $this->queueError = null;
     $this->delays = [];
     $this->queue = $this->getMockBuilder(Queue::class)->disableOriginalConstructor()->onlyMethods(['push', 'delay'])->getMock();
     $this->queue->method('delay')->willReturnCallback(function ($seconds) {
@@ -45,6 +54,9 @@ beforeEach(function () {
         return $this->queue;
     });
     $this->queue->method('push')->willReturnCallback(function (PurgeAssetUrlJob $job) {
+        if ($this->queueError) {
+            throw $this->queueError;
+        }
         $this->jobs[] = $job;
         return (string) count($this->jobs);
     });
@@ -126,6 +138,54 @@ it('purges the old rename URL and the captured delete URL, not a veto or rollbac
     Event::trigger(Elements::class, Elements::EVENT_AFTER_DELETE_ELEMENT, new ElementEvent(['element' => $this->asset]));
     Event::trigger(Queue::class, Queue::EVENT_AFTER_EXEC);
     expect($this->jobs)->toHaveCount(2)->and($this->jobs[1]->urls)->toBe([$deleted]);
+});
+
+it('queues a committed delete at shutdown when a later one ends the request', function (bool $rolledBack) {
+    new CdnAssetPurge('cdn-asset-purge');
+    $delete = function () {
+        Event::trigger($this->asset, Asset::EVENT_BEFORE_DELETE, new ModelEvent());
+        $tx = $this->db->beginTransaction();
+        Event::trigger(ImageTransformer::class, ImageTransformer::EVENT_DELETE_TRANSFORMED_IMAGE, new ImageTransformerOperationEvent([
+            'asset' => $this->asset, 'path' => '_card/' . basename($this->assetUrl),
+        ]));
+        return $tx;
+    };
+    $delete()->commit();
+    Event::trigger(Elements::class, Elements::EVENT_AFTER_DELETE_ELEMENT, new ElementEvent(['element' => $this->asset]));
+    $committed = ['https://renditions.example/_card/hero.jpg', $this->assetUrl];
+
+    $this->assetUrl = 'https://images.example/sub/locked.jpg';
+    $tx = $delete();
+    if ($rolledBack) {
+        $tx->rollBack(); // Craft caught the exception and threw it again
+    }
+
+    shutDown();
+    expect($this->jobs)->toHaveCount(1)->and($this->jobs[0]->urls)->toBe($committed)
+        ->and($this->db->getTransaction())->toBeNull();
+    shutDown();
+    expect($this->jobs)->toHaveCount(1);
+})->with(['uncaught exception' => true, 'fatal error or exit inside the transaction' => false]);
+
+it('keeps committed URLs out of an unfinished transaction', function () {
+    new CdnAssetPurge('cdn-asset-purge');
+    Event::trigger(Assets::class, Assets::EVENT_AFTER_REPLACE_ASSET, new ReplaceAssetEvent(['asset' => $this->asset]));
+    $this->db->beginTransaction();
+    Event::trigger(Application::class, Application::EVENT_AFTER_REQUEST); // Craft::$app->end()
+    expect($this->jobs)->toBe([]);
+    shutDown();
+    expect($this->jobs)->toHaveCount(1)->and($this->jobs[0]->urls)->toBe([$this->assetUrl]);
+});
+
+it('logs the URLs to purge manually when the queue is unavailable at shutdown', function () {
+    $this->queueError = new RuntimeException('queue is down');
+    new CdnAssetPurge('cdn-asset-purge');
+    Event::trigger(Assets::class, Assets::EVENT_AFTER_REPLACE_ASSET, new ReplaceAssetEvent(['asset' => $this->asset]));
+    Craft::getLogger()->messages = [];
+    shutDown();
+    $errors = array_filter(Craft::getLogger()->messages, fn ($message) => $message[1] === yii\log\Logger::LEVEL_ERROR);
+    expect($errors)->toHaveCount(1)
+        ->and(reset($errors)[0])->toContain('queue is down')->toContain($this->assetUrl);
 });
 
 it('does not confuse a source filesystem with its transform filesystem', function () {

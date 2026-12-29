@@ -92,7 +92,8 @@ class CdnAssetPurge extends Module
 
     private function flush(): void
     {
-        if ($this->urls === []) {
+        // A job pushed inside an open transaction would be lost if that rolls back.
+        if ($this->urls === [] || Craft::$app->getDb()->getTransaction() !== null) {
             return;
         }
 
@@ -107,6 +108,29 @@ class CdnAssetPurge extends Module
         } catch (\Throwable $e) {
             $this->urls += $pending;
             throw $e;
+        }
+    }
+
+    /**
+     * Queues committed URLs that are still waiting when PHP shuts down, because
+     * the request failed or exited before it could queue them.
+     */
+    private function flushOnShutdown(): void
+    {
+        if ($this->urls === []) {
+            return;
+        }
+
+        try {
+            // The database would discard an unfinished transaction anyway. End it
+            // first, or the purge job would be discarded with it.
+            while (($transaction = Craft::$app->getDb()->getTransaction()) !== null) {
+                $transaction->rollBack();
+            }
+
+            $this->flush();
+        } catch (\Throwable $e) {
+            Craft::error("Could not queue the CDN purge ({$e->getMessage()}). Purge these URLs manually: " . implode(', ', $this->urls), __METHOD__);
         }
     }
 
@@ -145,6 +169,9 @@ class CdnAssetPurge extends Module
         Event::on(Application::class, Application::EVENT_AFTER_REQUEST, fn () => $this->flush());
         Event::on(Queue::class, Queue::EVENT_AFTER_EXEC, fn () => $this->flush());
         Event::on(Queue::class, Queue::EVENT_AFTER_ERROR, fn () => $this->flush());
+
+        // An uncaught exception, fatal error or exit() skips EVENT_AFTER_REQUEST.
+        register_shutdown_function(fn () => $this->flushOnShutdown());
 
         // Purge when asset file is replaced (same URL, new content)
         Event::on(
