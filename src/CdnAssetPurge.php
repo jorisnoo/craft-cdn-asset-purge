@@ -12,8 +12,11 @@ use craft\events\ModelEvent;
 use craft\events\ReplaceAssetEvent;
 use craft\helpers\Assets as AssetHelper;
 use craft\helpers\Html;
+use craft\helpers\Queue as QueueHelper;
 use craft\imagetransforms\ImageTransformer;
 use craft\models\Volume;
+use craft\queue\jobs\Proxy;
+use craft\queue\Queue as CraftQueue;
 use craft\services\Assets;
 use craft\services\Elements;
 use craft\web\Response;
@@ -24,6 +27,7 @@ use yii\base\Application;
 use yii\base\Event;
 use yii\base\Module;
 use yii\db\Connection;
+use yii\queue\PushEvent;
 use yii\queue\Queue;
 
 /**
@@ -38,6 +42,9 @@ class CdnAssetPurge extends Module
 
     /** @var array<string,string> URLs from an uncommitted asset operation */
     private array $transactionUrls = [];
+
+    /** @var list<array{PushEvent, array<string,string>}> Failed handoffs for jobs already stored by Craft */
+    private array $proxyRetries = [];
 
     public static function getInstance(): static
     {
@@ -102,15 +109,49 @@ class CdnAssetPurge extends Module
         // A synchronous queue can fire afterExec from inside push().
         $pending = $this->urls;
         $this->urls = [];
+        $handoff = null;
         try {
-            $id = Craft::$app->getQueue()->push(new PurgeAssetUrlJob(['urls' => array_values($pending)]));
+            $id = $this->push(new PurgeAssetUrlJob(['urls' => array_values($pending)]), $handoff);
             if ($id === null) {
                 throw new PurgeFailedException('Queue declined the CDN purge job.');
             }
             return true;
         } catch (\Throwable $e) {
-            $this->urls += $pending;
+            if ($handoff === null) {
+                $this->urls += $pending;
+            } elseif ($handoff->id === null) {
+                $this->proxyRetries[] = [$handoff, $pending];
+            }
             throw $e;
+        }
+    }
+
+    private function push(PurgeAssetUrlJob $job, ?PushEvent &$handoff): ?string
+    {
+        $queue = Craft::$app->getQueue();
+        $proxy = $queue instanceof CraftQueue ? $queue->proxyQueue : null;
+        if (!$proxy instanceof Queue) {
+            return $queue->push($job);
+        }
+
+        // Craft stores the local job before forwarding its ID. Start watching only
+        // after other beforePush listeners have had a chance to queue their own jobs.
+        $capture = static function (PushEvent $event) use (&$handoff, $queue) {
+            if ($event->job instanceof Proxy && Craft::$app->get($event->job->queue) === $queue) {
+                $handoff ??= $event;
+            }
+        };
+        $watch = static function (PushEvent $event) use ($job, $proxy, $capture) {
+            if ($event->job === $job) {
+                $proxy->on(Queue::EVENT_BEFORE_PUSH, $capture, null, false);
+            }
+        };
+        Event::on(Queue::class, Queue::EVENT_BEFORE_PUSH, $watch);
+        try {
+            return $queue->push($job);
+        } finally {
+            Event::off(Queue::class, Queue::EVENT_BEFORE_PUSH, $watch);
+            $proxy->off(Queue::EVENT_BEFORE_PUSH, $capture);
         }
     }
 
@@ -120,7 +161,7 @@ class CdnAssetPurge extends Module
      */
     private function flushOnShutdown(): void
     {
-        if ($this->urls === []) {
+        if ($this->urls === [] && $this->proxyRetries === []) {
             return;
         }
 
@@ -131,10 +172,32 @@ class CdnAssetPurge extends Module
                 $transaction->rollBack();
             }
 
+            // Retry only the proxy message. Even if a worker already ran the job,
+            // another message for the same ID cannot reserve it a second time.
+            foreach ($this->proxyRetries as $key => [$event, $urls]) {
+                unset($this->proxyRetries[$key]);
+                try {
+                    if (QueueHelper::push($event->job, $event->priority, $event->delay, $event->ttr, $event->sender) === null) {
+                        throw new PurgeFailedException('Proxy queue declined the CDN purge job.');
+                    }
+                } catch (\Throwable $e) {
+                    $this->logQueueFailure($e, $urls);
+                }
+            }
             $this->flush();
         } catch (\Throwable $e) {
-            Craft::error("Could not queue the CDN purge ({$e->getMessage()}). Purge these URLs manually: " . implode(', ', $this->urls), __METHOD__);
+            $urls = $this->urls;
+            foreach ($this->proxyRetries as [, $pending]) {
+                $urls += $pending;
+            }
+            $this->logQueueFailure($e, $urls);
         }
+    }
+
+    /** @param array<string,string> $urls */
+    private function logQueueFailure(\Throwable $e, array $urls): void
+    {
+        Craft::error("Could not queue the CDN purge ({$e->getMessage()}). Purge these URLs manually: " . implode(', ', $urls), __METHOD__);
     }
 
     private function monitors(Volume $volume, bool $transform = false): bool

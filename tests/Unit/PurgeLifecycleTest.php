@@ -34,13 +34,28 @@ use yii\base\Action;
 use yii\base\ActionEvent;
 use yii\base\Event;
 use yii\mutex\Mutex;
+use yii\queue\ExecEvent;
 use yii\queue\PushEvent;
+use yii\queue\sync\Queue as ProxyQueue;
 
 function shutDown(): void
 {
     foreach ($GLOBALS['shutdownFunctions'] as $function) {
         $function();
     }
+}
+
+function installCraftQueue(Mutex $mutex): Queue
+{
+    $db = Craft::$app->getDb();
+    $db->createCommand('CREATE TABLE queue (
+        id INTEGER PRIMARY KEY, channel TEXT, job BLOB, description TEXT, timePushed INTEGER,
+        ttr INTEGER, delay INTEGER, priority INTEGER, fail INTEGER DEFAULT 0, timeUpdated INTEGER,
+        dateReserved TEXT, attempt INTEGER DEFAULT 0
+    )')->execute();
+    $queue = new Queue(['db' => $db, 'mutex' => $mutex]);
+    Craft::$app->set('queue', $queue);
+    return $queue;
 }
 
 beforeEach(function () {
@@ -130,12 +145,7 @@ it('queues transforms deleted while the page template renders', function (bool $
     $request = $this->createStub(Request::class);
     $request->method('getIsSiteRequest')->willReturn(true);
     Craft::$app->set('request', $request);
-    $this->db->createCommand('CREATE TABLE queue (
-        id INTEGER PRIMARY KEY, channel TEXT, job BLOB, description TEXT, timePushed INTEGER,
-        ttr INTEGER, delay INTEGER, priority INTEGER, fail INTEGER DEFAULT 0, timeUpdated INTEGER
-    )')->execute();
-    $queue = new Queue(['db' => $this->db, 'mutex' => $this->createStub(Mutex::class)]);
-    Craft::$app->set('queue', $queue);
+    $queue = installCraftQueue($this->createStub(Mutex::class));
     $queue->on(Queue::EVENT_BEFORE_PUSH, function () {
         if ($this->queueError) {
             throw $this->queueError;
@@ -255,6 +265,81 @@ it('keeps committed URLs out of an unfinished transaction', function () {
     expect($this->jobs)->toBe([]);
     shutDown();
     expect($this->jobs)->toHaveCount(1)->and($this->jobs[0]->urls)->toBe([$this->assetUrl]);
+});
+
+it('retries the proxy handoff without storing a second purge job', function (bool $render, bool $recovers, bool $workerRuns) {
+    $this->config->getGeneral()->runQueueAutomatically = false;
+    $mutex = $this->createStub(Mutex::class);
+    $mutex->method('acquire')->willReturn(true);
+    $queue = installCraftQueue($mutex);
+    $queue->proxyQueue = new ProxyQueue();
+    $attempts = [];
+    $this->queueError = new RuntimeException('proxy is down');
+    $queue->proxyQueue->on(Queue::EVENT_BEFORE_PUSH, function (PushEvent $event) use (&$attempts) {
+        $attempts[] = [$event->job->jobId, $event->priority, $event->ttr];
+        if ($this->queueError) {
+            throw $this->queueError;
+        }
+    });
+    // Record executions in place of sending requests to the CDN.
+    $queue->on(Queue::EVENT_BEFORE_EXEC, function (ExecEvent $event) {
+        $this->jobs[] = $event->job;
+        $event->handled = true;
+    }, null, false);
+    new CdnAssetPurge('cdn-asset-purge');
+    $queue->priority(42)->ttr(90);
+    Event::trigger(Assets::class, Assets::EVENT_AFTER_REPLACE_ASSET, new ReplaceAssetEvent(['asset' => $this->asset]));
+
+    if ($render) {
+        Craft::$app->state = Application::STATE_SENDING_RESPONSE;
+        Event::trigger(View::class, View::EVENT_AFTER_RENDER_PAGE_TEMPLATE);
+    } else {
+        expect(fn () => Event::trigger(Application::class, Application::EVENT_AFTER_REQUEST))->toThrow('proxy is down');
+    }
+    expect($queue->getTotalJobs())->toBe(1);
+    if ($workerRuns) {
+        $queue->executeJob();
+    }
+    $this->queueError = $recovers ? null : $this->queueError;
+    Craft::getLogger()->messages = [];
+    shutDown();
+    expect($queue->getTotalJobs())->toBe($workerRuns ? 0 : 1);
+    if ($recovers) {
+        shutDown();
+        $queue->proxyQueue->run();
+        expect($this->jobs)->toHaveCount(1)->and($this->jobs[0]->urls)->toBe([$this->assetUrl]);
+    } else {
+        $errors = array_filter(Craft::getLogger()->messages, fn ($m) => $m[1] === yii\log\Logger::LEVEL_ERROR);
+        expect($errors)->toHaveCount(1)->and(reset($errors)[0])->toContain($this->assetUrl);
+    }
+    expect($attempts)->toBe([['1', 42, 90], ['1', 42, 90]]);
+})->with([
+    'after request' => [false, true, false],
+    'after rendering' => [true, true, false],
+    'worker already ran the local job' => [false, true, true],
+    'persistent outage' => [true, false, false],
+]);
+
+it('retries the full purge when a different job reached the proxy before the local failure', function () {
+    $this->config->getGeneral()->runQueueAutomatically = false;
+    $queue = installCraftQueue($this->createStub(Mutex::class));
+    $queue->proxyQueue = new ProxyQueue();
+    $other = new PurgeAssetUrlJob(['urls' => ['https://images.example/other.jpg']]);
+    $before = function (PushEvent $event) use ($queue, $other) {
+        if ($event->job !== $other) {
+            $queue->push($other);
+            throw new RuntimeException('local push failed');
+        }
+    };
+    $queue->on(Queue::EVENT_BEFORE_PUSH, $before);
+    new CdnAssetPurge('cdn-asset-purge');
+    Event::trigger(Assets::class, Assets::EVENT_AFTER_REPLACE_ASSET, new ReplaceAssetEvent(['asset' => $this->asset]));
+    expect(fn () => Event::trigger(Application::class, Application::EVENT_AFTER_REQUEST))->toThrow('local push failed');
+    $queue->off(Queue::EVENT_BEFORE_PUSH, $before);
+    shutDown();
+
+    $jobs = $this->db->createCommand('SELECT job FROM queue ORDER BY id')->queryColumn();
+    expect($jobs)->toHaveCount(2)->and($queue->serializer->unserialize($jobs[1])->urls)->toBe([$this->assetUrl]);
 });
 
 it('logs the URLs to purge manually when the queue is unavailable at shutdown', function () {
