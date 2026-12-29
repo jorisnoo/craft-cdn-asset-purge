@@ -16,6 +16,7 @@ use craft\imagetransforms\ImageTransformer;
 use craft\models\Volume;
 use craft\services\Assets;
 use craft\services\Elements;
+use craft\web\Response;
 use craft\web\View;
 use WeakMap;
 use yii\base\ActionEvent;
@@ -91,11 +92,11 @@ class CdnAssetPurge extends Module
         }
     }
 
-    private function flush(): void
+    private function flush(): bool
     {
         // A job pushed inside an open transaction would be lost if that rolls back.
         if ($this->urls === [] || Craft::$app->getDb()->getTransaction() !== null) {
-            return;
+            return false;
         }
 
         // A synchronous queue can fire afterExec from inside push().
@@ -106,6 +107,7 @@ class CdnAssetPurge extends Module
             if ($id === null) {
                 throw new PurgeFailedException('Queue declined the CDN purge job.');
             }
+            return true;
         } catch (\Throwable $e) {
             $this->urls += $pending;
             throw $e;
@@ -176,9 +178,24 @@ class CdnAssetPurge extends Module
                 return;
             }
             try {
-                $this->flush();
+                if (!$this->flush()) {
+                    return;
+                }
             } catch (\Throwable) {
                 // Don't break the visitor's page; the shutdown flush tries again and logs a failure.
+                return;
+            }
+
+            // Craft measures the template before the queue runner adds its script.
+            $response = Craft::$app->getResponse();
+            if ($response instanceof Response) {
+                $response->on(Response::EVENT_AFTER_PREPARE, static function () use ($response) {
+                    $headers = $response->getHeaders();
+                    if ($headers->has('Content-Length') && is_string($response->content)
+                        && in_array($response->getContentType(), ['text/html', 'application/xhtml+xml'], true)) {
+                        $headers->set('Content-Length', (string) strlen($response->content));
+                    }
+                });
             }
         });
 

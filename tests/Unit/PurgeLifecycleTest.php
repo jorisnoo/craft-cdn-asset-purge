@@ -2,6 +2,7 @@
 
 use craft\config\GeneralConfig;
 use craft\controllers\AssetsController;
+use craft\db\Connection;
 use craft\elements\Asset;
 use craft\events\ElementEvent;
 use craft\events\ImageTransformerOperationEvent;
@@ -16,6 +17,7 @@ use craft\services\Assets;
 use craft\services\Config;
 use craft\services\Elements;
 use craft\web\Application;
+use craft\web\Request;
 use craft\web\Response as WebResponse;
 use craft\web\TemplateResponseBehavior;
 use craft\web\TemplateResponseFormatter;
@@ -31,7 +33,8 @@ use Noo\CraftCdnAssetPurge\PurgeFailedException;
 use yii\base\Action;
 use yii\base\ActionEvent;
 use yii\base\Event;
-use yii\db\Connection;
+use yii\mutex\Mutex;
+use yii\queue\PushEvent;
 
 function shutDown(): void
 {
@@ -68,11 +71,11 @@ beforeEach(function () {
     $this->request = new yii\web\Request();
     $this->assets = $this->createStub(Assets::class);
     $app = $this->getMockBuilder(Application::class)->disableOriginalConstructor()
-        ->onlyMethods(['getConfig', 'getQueue', 'getDb', 'getAssets', 'getRequest', 'getVersion', 'getView', 'handleRequest'])->getMock();
+        ->onlyMethods(['getConfig', 'getDb', 'getAssets', 'getVersion', 'getView', 'handleRequest'])->getMock();
     $app->method('getConfig')->willReturn($this->config);
-    $app->method('getQueue')->willReturn($this->queue);
+    $app->set('queue', $this->queue);
     $app->method('getDb')->willReturn($this->db);
-    $app->method('getRequest')->willReturn($this->request);
+    $app->set('request', $this->request);
     $app->method('getAssets')->willReturn($this->assets);
     $app->method('getVersion')->willReturn('5.0');
     Craft::$app = $app;
@@ -122,7 +125,25 @@ it('batches committed asset and transform events once per request or worker job'
     'legacy volume handles' => [['volumes' => ['editorial']]],
 ]);
 
-it('queues transforms deleted while the page template renders', function (bool $queueWorks) {
+it('queues transforms deleted while the page template renders', function (bool $queueWorks, bool $sendLength) {
+    $this->config->getGeneral()->sendContentLengthHeader = $sendLength;
+    $request = $this->createStub(Request::class);
+    $request->method('getIsSiteRequest')->willReturn(true);
+    Craft::$app->set('request', $request);
+    $this->db->createCommand('CREATE TABLE queue (
+        id INTEGER PRIMARY KEY, channel TEXT, job BLOB, description TEXT, timePushed INTEGER,
+        ttr INTEGER, delay INTEGER, priority INTEGER, fail INTEGER DEFAULT 0, timeUpdated INTEGER
+    )')->execute();
+    $queue = new Queue(['db' => $this->db, 'mutex' => $this->createStub(Mutex::class)]);
+    Craft::$app->set('queue', $queue);
+    $queue->on(Queue::EVENT_BEFORE_PUSH, function () {
+        if ($this->queueError) {
+            throw $this->queueError;
+        }
+    });
+    $queue->on(Queue::EVENT_AFTER_PUSH, function (PushEvent $event) {
+        $this->jobs[] = $event->job;
+    });
     new CdnAssetPurge('cdn-asset-purge');
     $view = $this->getMockBuilder(View::class)->disableOriginalConstructor()
         ->onlyMethods(['renderTemplate', 'resolveTemplate', 'getTemplateMode', 'setTemplateMode'])->getMock();
@@ -134,7 +155,7 @@ it('queues transforms deleted while the page template renders', function (bool $
                 'asset' => $this->asset, 'path' => $path,
             ]));
         }
-        return '<body>page</body>';
+        return '<body>page café</body>';
     });
     $response = $this->getMockBuilder(WebResponse::class)->onlyMethods(['sendHeaders', 'sendContent'])
         ->setConstructorArgs([['charset' => 'UTF-8', 'version' => '1.1']])->getMock();
@@ -142,23 +163,30 @@ it('queues transforms deleted while the page template renders', function (bool $
     $response->format = TemplateResponseFormatter::FORMAT;
     $response->formatters[TemplateResponseFormatter::FORMAT] = TemplateResponseFormatter::class;
     $response->attachBehavior(TemplateResponseBehavior::NAME, new TemplateResponseBehavior(['template' => 'page', 'variables' => [], 'templateMode' => null]));
-    // Craft adds its queue runner script to the page on this event, but only for jobs queued before it.
-    $jobsBeforeSend = null;
-    $response->on(WebResponse::EVENT_AFTER_PREPARE, function () use (&$jobsBeforeSend) {
-        $jobsBeforeSend = count($this->jobs);
-    });
+    Craft::$app->set('response', $response);
     $this->queueError = $queueWorks ? null : new RuntimeException('queue is down');
     Craft::$app->method('getView')->willReturn($view);
     Craft::$app->method('handleRequest')->willReturn($response);
 
-    Craft::$app->run();
+    Craft::setAlias('@web', 'https://site.example');
+    try {
+        Craft::$app->run();
+    } finally {
+        Craft::setAlias('@web', null);
+    }
 
-    expect($response->content)->toContain('page')->and($jobsBeforeSend)->toBe($queueWorks ? 1 : 0);
+    expect($response->content)->toContain('page café')->toEndWith('</body>')
+        ->and(str_contains($response->content, 'XMLHttpRequest'))->toBe($queueWorks)
+        ->and($response->getHeaders()->get('Content-Length'))->toBe($sendLength ? (string) strlen($response->content) : null);
     $this->queueError = null;
     shutDown();
     expect($this->jobs)->toHaveCount(1)
         ->and($this->jobs[0]->urls)->toBe(['https://renditions.example/_card/hero.jpg', 'https://renditions.example/_card/other.jpg']);
-})->with(['queue available' => true, 'queue briefly unavailable' => false]);
+})->with([
+    'runner with content length' => [true, true],
+    'runner without content length' => [true, false],
+    'queue briefly unavailable' => [false, true],
+]);
 
 it('does not split the batch when a page template renders before the request ends', function () {
     new CdnAssetPurge('cdn-asset-purge');
