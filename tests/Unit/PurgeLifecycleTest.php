@@ -16,6 +16,10 @@ use craft\services\Assets;
 use craft\services\Config;
 use craft\services\Elements;
 use craft\web\Application;
+use craft\web\Response as WebResponse;
+use craft\web\TemplateResponseBehavior;
+use craft\web\TemplateResponseFormatter;
+use craft\web\View;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
@@ -64,7 +68,7 @@ beforeEach(function () {
     $this->request = new yii\web\Request();
     $this->assets = $this->createStub(Assets::class);
     $app = $this->getMockBuilder(Application::class)->disableOriginalConstructor()
-        ->onlyMethods(['getConfig', 'getQueue', 'getDb', 'getAssets', 'getRequest', 'getVersion'])->getMock();
+        ->onlyMethods(['getConfig', 'getQueue', 'getDb', 'getAssets', 'getRequest', 'getVersion', 'getView', 'handleRequest'])->getMock();
     $app->method('getConfig')->willReturn($this->config);
     $app->method('getQueue')->willReturn($this->queue);
     $app->method('getDb')->willReturn($this->db);
@@ -117,6 +121,54 @@ it('batches committed asset and transform events once per request or worker job'
     'filesystem handles' => [['filesystems' => ['images', 'renditions']]],
     'legacy volume handles' => [['volumes' => ['editorial']]],
 ]);
+
+it('queues transforms deleted while the page template renders', function (bool $queueWorks) {
+    new CdnAssetPurge('cdn-asset-purge');
+    $view = $this->getMockBuilder(View::class)->disableOriginalConstructor()
+        ->onlyMethods(['renderTemplate', 'resolveTemplate', 'getTemplateMode', 'setTemplateMode'])->getMock();
+    $view->method('getTemplateMode')->willReturn(View::TEMPLATE_MODE_SITE);
+    $view->method('resolveTemplate')->willReturn('page.twig');
+    $view->method('renderTemplate')->willReturnCallback(function () {
+        foreach (['_card/hero.jpg', '_card/other.jpg', '_card/hero.jpg'] as $path) {
+            Event::trigger(ImageTransformer::class, ImageTransformer::EVENT_DELETE_TRANSFORMED_IMAGE, new ImageTransformerOperationEvent([
+                'asset' => $this->asset, 'path' => $path,
+            ]));
+        }
+        return '<body>page</body>';
+    });
+    $response = $this->getMockBuilder(WebResponse::class)->onlyMethods(['sendHeaders', 'sendContent'])
+        ->setConstructorArgs([['charset' => 'UTF-8', 'version' => '1.1']])->getMock();
+    $response->getHeaders()->set('content-type', 'text/html');
+    $response->format = TemplateResponseFormatter::FORMAT;
+    $response->formatters[TemplateResponseFormatter::FORMAT] = TemplateResponseFormatter::class;
+    $response->attachBehavior(TemplateResponseBehavior::NAME, new TemplateResponseBehavior(['template' => 'page', 'variables' => [], 'templateMode' => null]));
+    // Craft adds its queue runner script to the page on this event, but only for jobs queued before it.
+    $jobsBeforeSend = null;
+    $response->on(WebResponse::EVENT_AFTER_PREPARE, function () use (&$jobsBeforeSend) {
+        $jobsBeforeSend = count($this->jobs);
+    });
+    $this->queueError = $queueWorks ? null : new RuntimeException('queue is down');
+    Craft::$app->method('getView')->willReturn($view);
+    Craft::$app->method('handleRequest')->willReturn($response);
+
+    Craft::$app->run();
+
+    expect($response->content)->toContain('page')->and($jobsBeforeSend)->toBe($queueWorks ? 1 : 0);
+    $this->queueError = null;
+    shutDown();
+    expect($this->jobs)->toHaveCount(1)
+        ->and($this->jobs[0]->urls)->toBe(['https://renditions.example/_card/hero.jpg', 'https://renditions.example/_card/other.jpg']);
+})->with(['queue available' => true, 'queue briefly unavailable' => false]);
+
+it('does not split the batch when a page template renders before the request ends', function () {
+    new CdnAssetPurge('cdn-asset-purge');
+    Craft::$app->state = Application::STATE_HANDLING_REQUEST;
+    Event::trigger(Assets::class, Assets::EVENT_AFTER_REPLACE_ASSET, new ReplaceAssetEvent(['asset' => $this->asset]));
+    Event::trigger(View::class, View::EVENT_AFTER_RENDER_PAGE_TEMPLATE);
+    expect($this->jobs)->toBe([]);
+    Event::trigger(Application::class, Application::EVENT_AFTER_REQUEST);
+    expect($this->jobs)->toHaveCount(1);
+});
 
 it('purges the old rename URL and the captured delete URL, not a veto or rollback', function () {
     new CdnAssetPurge('cdn-asset-purge');

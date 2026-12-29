@@ -16,6 +16,7 @@ use craft\imagetransforms\ImageTransformer;
 use craft\models\Volume;
 use craft\services\Assets;
 use craft\services\Elements;
+use craft\web\View;
 use WeakMap;
 use yii\base\ActionEvent;
 use yii\base\Application;
@@ -167,6 +168,20 @@ class CdnAssetPurge extends Module
         });
 
         Event::on(Application::class, Application::EVENT_AFTER_REQUEST, fn () => $this->flush());
+
+        // Craft renders page templates while sending the response, after EVENT_AFTER_REQUEST.
+        // Queue before the page is sent, so Craft can add its queue runner script to it.
+        Event::on(View::class, View::EVENT_AFTER_RENDER_PAGE_TEMPLATE, function () {
+            if (Craft::$app->state < Application::STATE_AFTER_REQUEST) {
+                return;
+            }
+            try {
+                $this->flush();
+            } catch (\Throwable) {
+                // Don't break the visitor's page; the shutdown flush tries again and logs a failure.
+            }
+        });
+
         Event::on(Queue::class, Queue::EVENT_AFTER_EXEC, fn () => $this->flush());
         Event::on(Queue::class, Queue::EVENT_AFTER_ERROR, fn () => $this->flush());
 

@@ -72,7 +72,7 @@ A setting that resolves to `null` (for example `App::env()` of an unset variable
 
 On asset replacement, rename, move or deletion, the module collects the original URL. It also collects generated URLs when Craft's built-in transformer deletes a rendition (including focal-point changes). Only public filesystems are eligible. A successful folder rename in the control panel purges the old asset and transform folder prefixes with `/*`.
 
-URLs are deduplicated and queued together at the end of the web or console request, or after each job in a long-running queue worker. Delete URLs are not queued on a vetoed delete. The queue push runs outside the asset save; a queue outage cannot roll back the editor's completed save. If the queue is unavailable, the module logs an error that lists the affected URLs. Fix the queue, then purge those URLs manually.
+URLs are deduplicated and queued together at the end of the web or console request, or after each job in a long-running queue worker. Craft renders page templates after that point, so URLs of transforms deleted while a page renders are queued just before the page is sent. Delete URLs are not queued on a vetoed delete. The queue push runs outside the asset save; a queue outage cannot roll back the editor's completed save. If the queue is unavailable, the module logs an error that lists the affected URLs. Fix the queue, then purge those URLs manually.
 
 If a request fails or exits partway, for example while deleting a folder, the URLs of changes it already committed are queued as PHP shuts down. Rolled-back changes are not purged. A process that is killed outright cannot queue anything, so purge the affected URLs manually.
 
